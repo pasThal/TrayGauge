@@ -40,7 +40,7 @@ TrayGauge is an independent utility. Account and plan support depends on the pro
 
 ## Build or publish
 
-**GitHub:** In **Actions**, run **Windows installers** to build x64 and x86 installer artifacts. To publish a release, push a new version tag such as `v0.1.2`. The workflow builds both installers, smoke-tests installation, launch, and uninstall, then publishes the binaries and checksums under **Releases** if both jobs pass.
+**GitHub:** In **Actions**, run **Windows installers** to build x64 and x86 installer artifacts. To publish a release, push a new version tag or update `installer/release-version.txt` on `main`. The workflow builds both installers, smoke-tests installation, launch, and uninstall, then publishes the binaries and checksums under **Releases** if both jobs pass.
 
 **Windows:** Install Python 3.12 for the target architecture and Inno Setup 6. From PowerShell in the project folder, run:
 

@@ -776,24 +776,15 @@ class TrayGaugeTrayApp:
             icon.stop()
 
     def run(self) -> None:
-        for key in self.KEYS:
-            threading.Thread(target=self._poll_loop, args=(key,), daemon=True).start()
         pystray = self.pystray
         if self.show_all:
-            threads = []
-            for k in self.KEYS:
-                icon = pystray.Icon(
-                    f"traygauge_{k}",
+            for key in self.KEYS:
+                self.provider_icons[key] = pystray.Icon(
+                    f"traygauge_{key}",
                     render_signed_out_icon(size=64),
-                    f"{k.title()}: Sign in required",
+                    f"{self.LABELS[key]}: Sign in required",
                     self._build_menu(),
                 )
-                self.provider_icons[k] = icon
-                t = threading.Thread(target=icon.run, daemon=False)
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
         else:
             self.single_icon = pystray.Icon(
                 "traygauge",
@@ -801,7 +792,18 @@ class TrayGaugeTrayApp:
                 self._tooltip_text(),
                 self._build_menu(),
             )
+
+        for key in self.KEYS:
+            threading.Thread(target=self._poll_loop, args=(key,), daemon=True).start()
+
+        if self.single_icon is not None:
             self.single_icon.run()
+        else:
+            threads = [threading.Thread(target=icon.run) for icon in self.provider_icons.values()]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
 
 
 def export_preview_strip(out_path: Path) -> None:
