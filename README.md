@@ -50,8 +50,6 @@ TrayGauge is an independent utility. Account and plan support depends on the pro
 
 Use `-Arch x86` with 32-bit Python. The installer and checksum go to `release/`. Add `-SmokeInstall` on a test machine to check installation and uninstall. To run from source, install the packages in `requirements-build.txt` and run `python traygauge.py`.
 
-Keep `usage_config.json` and `*.dpapi` files out of public releases. They may contain account session data.
-
 ## License
 
 [MIT](LICENSE)
