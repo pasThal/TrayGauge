@@ -26,7 +26,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,7 @@ class ProviderQuota:
     weekly_left: float | None  # 0..100 (inner ring)
     credits_text: str = ""
     reset_text: str = ""
+    live: bool = False
 
 
 # Exact colors sampled from user's drawings
@@ -352,6 +353,7 @@ class TrayGaugeTrayApp:
         self.sign_out_revision = 0
         self.refresh_errors: dict[str, str] = {}
         self.signing_in: set[str] = set()
+        self.gemini_process: subprocess.Popen | None = None
         self.icon_state: dict[str, tuple] = {}
         self.single_icon: Any = None
         self.provider_icons: dict[str, Any] = {}
@@ -384,7 +386,7 @@ class TrayGaugeTrayApp:
         quota = self.quotas.get(key)
         label = self.LABELS[key]
         if quota:
-            status = " (stale)" if key in self.refresh_errors else " (snapshot)" if key == "gemini" else ""
+            status = " (stale)" if key in self.refresh_errors else " (snapshot)" if key == "gemini" and not quota.live else ""
             period = "?" if quota.period_left is None else f"{quota.period_left:.0f}%"
             weekly = "?" if quota.weekly_left is None else f"{quota.weekly_left:.0f}%"
             return f"{label}: {period} current | {weekly} wk{status}"
@@ -444,6 +446,7 @@ class TrayGaugeTrayApp:
                 period_left=None if period is None else 100.0 - period,
                 weekly_left=None if weekly is None else 100.0 - weekly,
                 credits_text=f"{credits['balance']} credits" if isinstance(credits, dict) and "balance" in credits else "",
+                live=key == "gemini" and config.get("live") is True,
             )
         except Exception as exc:
             error = "Usage unavailable" if key == "gemini" else "Refresh failed"
@@ -461,7 +464,7 @@ class TrayGaugeTrayApp:
             if config != session:
                 self.client.set_provider_memory(key, config)
                 try:
-                    save_encrypted_sessions(self.client.providers)
+                    self._save_sessions()
                 except OSError as exc:
                     print(f"[TrayGauge] Could not save renewed session: {exc}", file=sys.stderr)
             if error:
@@ -499,11 +502,84 @@ class TrayGaugeTrayApp:
         for key in ("chatgpt", "claude"):
             self.refresh_events[key].set()
 
+    def _save_sessions(self) -> None:
+        sessions = self.client.providers.copy()
+        if "gemini" in sessions:
+            sessions["gemini"] = {key: value for key, value in sessions["gemini"].items() if key != "live"}
+        save_encrypted_sessions(sessions)
+
+    def _stop_gemini(self) -> None:
+        if self.gemini_process is not None:
+            if self.gemini_process.stdin is not None:
+                self.gemini_process.stdin.close()
+            self.gemini_process = None
+            quota = self.quotas.get("gemini")
+            if quota and quota.live:
+                self.quotas["gemini"] = replace(quota, live=False)
+                self.refresh_errors.setdefault("gemini", "Live session ended")
+                self.update_icons()
+
+    def _watch_gemini(self, command: list[str], revision: int, options: dict[str, Any]) -> None:
+        received = False
+        with self.session_lock:
+            if revision != self.sign_out_revision or self.stop_event.is_set():
+                return
+            self._stop_gemini()
+            proc = subprocess.Popen(
+                [*command, "--auth-helper", "gemini", "--watch-gemini"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                **options,
+            )
+            self.gemini_process = proc
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                try:
+                    cfg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(cfg, dict):
+                    continue
+                with self.session_lock:
+                    if self.gemini_process is not proc:
+                        return
+                    if cfg.get("error") or (cfg.get("message") and "gemini" in self.quotas):
+                        self.refresh_errors["gemini"] = cfg.get("error") or "Usage unavailable"
+                        self.update_icons()
+                        received = True
+                        continue
+                    first_update = not received
+                    received = True
+                    self.client.set_provider_memory("gemini", cfg)
+                    if first_update:
+                        self.last_changed_key = "gemini"
+                        self._save_sessions()
+                        self._update_menus()
+                self.poll_once("gemini")
+        finally:
+            with self.session_lock:
+                if self.gemini_process is proc:
+                    self._stop_gemini()
+                    if received:
+                        self._save_sessions()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait()
+        if not received and revision == self.sign_out_revision and not self.stop_event.is_set():
+            raise RuntimeError("Gemini sign-in closed before usage was captured.")
+
     def sign_in(self, provider: str) -> None:
         with self.session_lock:
-            if provider in self.signing_in:
-                return
-            self.signing_in.add(provider)
+            if provider != "gemini":
+                if provider in self.signing_in:
+                    return
+                self.signing_in.add(provider)
             revision_at_launch = self.sign_out_revision
 
         def _worker() -> None:
@@ -512,14 +588,17 @@ class TrayGaugeTrayApp:
                     command = [str(Path(sys.executable).with_name("TrayGaugeAuth.exe"))]
                 else:
                     command = [sys.executable, str(Path(__file__).resolve())]
+                options = {
+                    "text": True,
+                    "encoding": "utf-8",
+                    "env": {**os.environ, "PYTHONIOENCODING": "utf-8"},
+                    "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                }
+                if provider == "gemini":
+                    self._watch_gemini(command, revision_at_launch, options)
+                    return
                 proc = subprocess.run(
-                    [*command, "--auth-helper", provider],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    check=False,
+                    [*command, "--auth-helper", provider], capture_output=True, check=False, **options
                 )
                 if proc.returncode != 0:
                     err = (proc.stderr or proc.stdout or "Sign-in failed").strip()
@@ -528,16 +607,11 @@ class TrayGaugeTrayApp:
                 with self.session_lock:
                     if revision_at_launch != self.sign_out_revision or self.stop_event.is_set():
                         return
-                    if provider == "gemini" and cfg.get("message") and provider in self.quotas:
-                        self.refresh_errors[provider] = "Snapshot update failed"
-                        self.update_icons()
-                        return
                     self.client.set_provider_memory(provider, cfg)
-                    if provider != "gemini":
-                        self.quotas.pop(provider, None)
+                    self.quotas.pop(provider, None)
                     self.refresh_errors.pop(provider, None)
                     self.last_changed_key = provider
-                    save_encrypted_sessions(self.client.providers)
+                    self._save_sessions()
                     self._update_menus()
                 self.refresh_events[provider].set()
             except Exception as exc:
@@ -554,6 +628,7 @@ class TrayGaugeTrayApp:
     def sign_out_all(self) -> None:
         with self.session_lock:
             self.sign_out_revision += 1
+            self._stop_gemini()
             self.client.clear_all()
             self.refresh_errors.clear()
             self.quotas.clear()
@@ -621,7 +696,7 @@ class TrayGaugeTrayApp:
                     for key in self.KEYS:
                         if key in signed_in:
                             menu.add_command(
-                                label="Update Gemini snapshot" if key == "gemini" else f"Reconnect {self.LABELS[key]}",
+                                label=f"Reconnect {self.LABELS[key]}",
                                 command=lambda k=key: (win.after(10, win.destroy), self.sign_in(k)),
                             )
                     menu.add_separator()
@@ -683,7 +758,7 @@ class TrayGaugeTrayApp:
                             _divider()
                         tk.Label(
                             card,
-                            text=f"Usage source: {q.label} ({q.plan})" + (" · Snapshot" if q.key == "gemini" else ""),
+                            text=f"Usage source: {q.label} ({q.plan})" + (" · Snapshot" if q.key == "gemini" and not q.live else ""),
                             bg=bg,
                             fg=muted,
                             font=("Segoe UI", 8),
@@ -768,6 +843,13 @@ class TrayGaugeTrayApp:
 
     def _on_quit(self, _icon: Any, _item: Any) -> None:
         self.stop_event.set()
+        with self.session_lock:
+            self._stop_gemini()
+            if self.client.providers.get("gemini", {}).get("live"):
+                try:
+                    self._save_sessions()
+                except OSError as exc:
+                    print(f"[TrayGauge] Could not save Gemini snapshot: {exc}", file=sys.stderr)
         for event in self.refresh_events.values():
             event.set()
         if self.single_icon is not None:
@@ -826,6 +908,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--all", action="store_true", help="Pin one stable icon per provider.")
     parser.add_argument("--preview", type=Path, help="Export a light-taskbar PNG preview and exit.")
     parser.add_argument("--auth-helper", choices=("chatgpt", "claude", "gemini"), help=argparse.SUPPRESS)
+    parser.add_argument("--watch-gemini", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args.auth_helper:
@@ -834,6 +917,20 @@ def main(argv: list[str] | None = None) -> int:
             cfg = ai_usage.login_chatgpt_ephemeral()
         elif args.auth_helper == "claude":
             cfg = ai_usage.login_claude_ephemeral()
+        elif args.watch_gemini:
+            stopped = threading.Event()
+
+            def stop_on_parent_exit() -> None:
+                os.read(sys.stdin.fileno(), 1)
+                stopped.set()
+
+            threading.Thread(target=stop_on_parent_exit, daemon=True).start()
+            ai_usage.login_gemini_ephemeral(
+                emit=lambda update: print(json.dumps(update), flush=True),
+                stopped=stopped,
+                interval=TrayGaugeTrayApp.REFRESH_SECONDS,
+            )
+            return 0
         else:
             cfg = ai_usage.login_gemini_ephemeral()
         print(json.dumps(cfg))

@@ -18,9 +18,9 @@ The **outer ring** shows how much usage you have left in the current period. The
 | --- | --- |
 | ChatGPT | Live quota checks on a two-second target interval |
 | Claude | Live quota checks on a two-second target interval |
-| Gemini | Snapshot from the Usage limits page. Use **Settings → Update Gemini snapshot** to capture a new reading. |
+| Gemini | Live checks on a two-second target interval while the private Gemini session is open in the background. If live checks are unavailable, TrayGauge labels the last captured reading. |
 
-ChatGPT and Claude refresh independently. TrayGauge marks the last reading as stale when a request fails and retries after 30 seconds, or 60 seconds if the provider rate-limits the request. Use **Refresh** to check again or **Settings → Reconnect** when prompted. ChatGPT readings reflect the Codex quota available to your account.
+Providers refresh independently. TrayGauge marks the last reading as stale when a request fails and retries after 30 seconds, or 60 seconds if the provider rate-limits the request. Use **Refresh** to check again or **Settings → Reconnect** when prompted. ChatGPT readings reflect the Codex quota available to your account.
 
 ## Install
 
@@ -36,7 +36,7 @@ The setup executables are unsigned, so Windows SmartScreen may show a prompt. SH
 
 Sign-in opens each provider in a private WebView2 window. Windows DPAPI encrypts saved session data for your Windows account. Use **Settings → Sign out all** to clear the saved sessions. TrayGauge uses the original ChargeGPT storage path so existing users can retain their sessions after upgrading.
 
-TrayGauge is an independent utility. Account and plan support depends on the providers’ web interfaces, which can change. Gemini usage stays at the last captured snapshot after its sign-in window closes.
+TrayGauge is an independent utility. Account and plan support depends on the providers’ web interfaces, which can change. Gemini keeps its Google credentials in the private WebView2 window. After restarting TrayGauge, use **Settings → Reconnect Gemini** to resume live updates from the saved snapshot.
 
 ## Build or publish
 

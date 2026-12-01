@@ -36,7 +36,7 @@ from urllib.parse import urlsplit
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("usage_config.json")
 CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -612,15 +612,111 @@ GEMINI_USAGE_SCRIPT = r"""
 """
 
 
-def login_gemini_ephemeral(timeout_seconds: int = 300) -> dict[str, Any]:
-    """Read the Gemini usage page and close the private window after capture."""
+# Reuse the read-only quota query issued by the signed-in Usage Limits page.
+# The URL is discovered anew each session because Google changes the query signature.
+GEMINI_LIVE_SCRIPT = r"""
+(() => {
+  if (location.origin !== 'https://gemini.google.com') return {status: 401};
+  const path = '/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery';
+  if (!window.__trayGaugeQuotaRequest) {
+    const request = performance.getEntriesByType('resource').find(({name}) => {
+      const url = new URL(name);
+      return url.origin === location.origin && url.pathname === path &&
+        url.searchParams.has('query_signature') &&
+        url.searchParams.get('variables')?.includes('GEMINI_USAGE_SETTINGS');
+    });
+    if (!request) return {status: -1};
+    window.__trayGaugeQuotaRequest = request.name;
+  }
+  if (window.__trayGaugeQuotaResult) {
+    const result = window.__trayGaugeQuotaResult;
+    delete window.__trayGaugeQuotaResult;
+    return result;
+  }
+  if (!window.__trayGaugeQuotaPending) {
+    window.__trayGaugeQuotaPending = true;
+    fetch(window.__trayGaugeQuotaRequest, {
+      credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    }).then(async response => {
+      if (!response.ok) return {status: response.status};
+      const text = (await response.text()).replace(/^\)\]}'\s*/, '');
+      const payload = JSON.parse(text);
+      const info = [payload].flat().map(item => item?.data?.viewer?.rpcs?.getUsageInfo)
+        .find(item => Array.isArray(item?.pools));
+      const percent = type => {
+        const used = info?.pools.find(pool => pool?.poolType === type)?.percentageUsed;
+        return typeof used === 'number' && used >= 0 && used <= 1 ? 100 * used : null;
+      };
+      const current = percent('GXU_FIVE_HOURLY');
+      const weekly = percent('GXU_WEEKLY');
+      return {
+        status: current === null && weekly === null ? 0 : 200,
+        current_used: current,
+        weekly_used: weekly,
+        plan: info?.subscriptionTier ?? null,
+      };
+    }).catch(() => ({status: 0})).then(result => {
+      window.__trayGaugeQuotaResult = result;
+      window.__trayGaugeQuotaPending = false;
+    });
+  }
+  return null;
+})()
+"""
+
+
+def _watch_gemini_usage(
+    window: Any, emit: Callable[[dict[str, Any]], None], stopped: threading.Event,
+    snapshot: dict[str, Any], interval: int,
+) -> None:
+    while not stopped.is_set():
+        started = time.monotonic()
+        result = None
+        try:
+            while not stopped.is_set() and time.monotonic() < started + 10:
+                result = window.evaluate_js(GEMINI_LIVE_SCRIPT)
+                if isinstance(result, dict):
+                    break
+                stopped.wait(0.25)
+        except Exception:
+            pass
+        if stopped.is_set():
+            return
+        status = result.get("status") if isinstance(result, dict) else 0
+        if status == 200:
+            update = {key: result.get(key) for key in ("current_used", "weekly_used", "plan")}
+            update["plan"] = snapshot.get("plan") or update["plan"]
+            update["live"] = True
+            update["captured_at"] = datetime.now(timezone.utc).isoformat()
+            emit(update)
+            stopped.wait(max(0, started + interval - time.monotonic()))
+        elif status == 429:
+            emit({"error": "Rate limited"})
+            stopped.wait(60)
+        elif status == 0 or status >= 500:
+            emit({"error": "Refresh failed"})
+            stopped.wait(30)
+        else:
+            emit({"error": "Reconnect Gemini" if status in (401, 403) else "Live Gemini usage unavailable"})
+            return
+
+
+def login_gemini_ephemeral(
+    timeout_seconds: int = 300,
+    *,
+    emit: Callable[[dict[str, Any]], None] | None = None,
+    stopped: threading.Event | None = None,
+    interval: int = 2,
+) -> dict[str, Any]:
+    """Read the Gemini usage page and optionally refresh in the private window."""
     try:
         import webview
     except ImportError as exc:
         raise RuntimeError("Gemini sign-in requires 'pywebview' (`pip install pywebview`).") from exc
 
     result: dict[str, Any] = {}
-    closed = threading.Event()
+    closed = stopped if stopped is not None else threading.Event()
 
     def poll(window: Any) -> None:
         _center_window_win32(window.title)
@@ -650,8 +746,17 @@ def login_gemini_ephemeral(timeout_seconds: int = 300) -> dict[str, Any]:
                 current_used=None, weekly_used=None, plan=None,
                 message="Signed in to Gemini, but usage percentages were unavailable.",
             )
-        if not closed.is_set():
-            window.destroy()
+        try:
+            if result and emit is not None and not closed.is_set():
+                emit(result)
+                if not result.get("message"):
+                    window.hide()
+                    _watch_gemini_usage(window, emit, closed, result, interval)
+        finally:
+            try:
+                window.destroy()
+            except Exception:
+                pass
 
     window = webview.create_window(
         "Gemini Usage Monitor | Settings > Usage limits",
@@ -730,9 +835,12 @@ class MultiAIUsageClient:
                 "plan": cfg.get("plan"),
                 "account": None,
                 "windows": [
-                    {"name": "Current Usage", "slot": "period", "used_percent": cfg["current_used"]},
-                    {"name": "Weekly Limit", "slot": "weekly", "used_percent": cfg["weekly_used"]},
-                ] if all(valid_usage_percent(cfg.get(key)) for key in ("current_used", "weekly_used")) else [],
+                    {"name": name, "slot": slot, "used_percent": cfg[field]}
+                    for name, slot, field in (
+                        ("Current Usage", "period", "current_used"), ("Weekly Limit", "weekly", "weekly_used")
+                    )
+                    if valid_usage_percent(cfg.get(field))
+                ],
                 "message": cfg.get("message"),
                 "raw": cfg,
             }
