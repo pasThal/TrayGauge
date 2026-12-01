@@ -19,7 +19,9 @@ import argparse
 import base64
 import ctypes
 import ctypes.wintypes
+import http.cookiejar
 import json
+import math
 import os
 import re
 import shutil
@@ -38,6 +40,7 @@ from typing import Any
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("usage_config.json")
 CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CHATGPT_SESSION_URL = "https://chatgpt.com/api/auth/session"
 CLAUDE_ORGS_URL = "https://claude.ai/api/organizations"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -137,25 +140,43 @@ def format_duration(seconds: int | float | None) -> str:
     return " ".join(parts)
 
 
+class UsageHTTPError(RuntimeError):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+def valid_usage_percent(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value <= 100 and math.isfinite(value)
+
+
 def _http_get_json(
     url: str,
     headers: dict[str, str],
     cookie: str = "",
     backend: str = "auto",
-    timeout: int = 20,
+    timeout: int = 8,
+    response_cookies: http.cookiejar.CookieJar | None = None,
 ) -> Any:
     """Perform a GET request returning parsed JSON, with optional curl fallback on 403."""
+    headers = {"cache-control": "no-cache", **headers}
+
     def _via_urllib() -> Any:
         req_headers = dict(headers)
         if cookie:
             req_headers["cookie"] = cookie
         req = urllib.request.Request(url, headers=req_headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {e.code} {e.reason}: {body[:300]}") from e
+            if response_cookies is None:
+                response = urllib.request.urlopen(req, timeout=timeout)
+            else:
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(response_cookies))
+                response = opener.open(req, timeout=timeout)
+            with response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise UsageHTTPError(exc.code) from exc
 
     def _via_curl() -> Any:
         curl_bin = shutil.which("curl.exe") or shutil.which("curl")
@@ -166,14 +187,14 @@ def _http_get_json(
             cmd.extend(["-H", f"{k}: {v}"])
         if cookie:
             cmd.extend(["-b", cookie])
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False,
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout + 2,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if proc.returncode != 0:
-            raise RuntimeError(f"curl failed ({proc.returncode}): {proc.stderr.strip()}")
+            raise RuntimeError(f"curl failed with exit code {proc.returncode}")
         body, _, status_str = proc.stdout.rpartition("\n")
         status_code = int(status_str.strip()) if status_str.strip().isdigit() else 0
-        if status_code >= 400 or status_code == 0:
-            raise RuntimeError(f"HTTP {status_code}: {body[:300]}")
+        if not 200 <= status_code < 300:
+            raise UsageHTTPError(status_code)
         return json.loads(body)
 
     if backend == "urllib":
@@ -182,10 +203,45 @@ def _http_get_json(
         return _via_curl()
     try:
         return _via_urllib()
-    except Exception as exc:
-        if "HTTP 403" in str(exc) and (shutil.which("curl.exe") or shutil.which("curl")):
+    except UsageHTTPError as exc:
+        if exc.status == 403 and (shutil.which("curl.exe") or shutil.which("curl")):
             return _via_curl()
         raise
+
+
+def _renew_chatgpt_session(cfg: dict[str, Any]) -> bool:
+    cookie = cfg.get("cookie", "")
+    saved_cookies = dict(
+        (name.strip(), value)
+        for name, sep, value in (part.strip().partition("=") for part in cookie.split(";"))
+        if sep
+    )
+    if not any("next-auth.session-token" in name for name in saved_cookies):
+        return False
+
+    jar = http.cookiejar.CookieJar()
+    session = _http_get_json(
+        CHATGPT_SESSION_URL,
+        headers={"accept": "application/json", "user-agent": DEFAULT_USER_AGENT},
+        cookie=cookie,
+        backend="urllib",
+        response_cookies=jar,
+    )
+    token = session.get("accessToken") if isinstance(session, dict) else None
+    if not isinstance(token, str) or not token:
+        return False
+
+    rotated = {
+        item.name: item.value
+        for item in jar
+        if item.domain.lstrip(".") == "chatgpt.com" and "next-auth.session-token" in item.name
+    }
+    if rotated:
+        saved_cookies = {name: value for name, value in saved_cookies.items() if "next-auth.session-token" not in name}
+        saved_cookies.update(rotated)
+        cfg["cookie"] = "; ".join(f"{name}={value}" for name, value in saved_cookies.items())
+    cfg["headers"] = {**cfg.get("headers", {}), "authorization": f"Bearer {token}"}
+    return True
 
 
 def _extract_cookie_dict(window: Any) -> dict[str, str]:
@@ -445,18 +501,9 @@ def login_claude_ephemeral(timeout_seconds: int = 300) -> dict[str, Any]:
                               if (!Array.isArray(orgs) || !orgs.length) return;
                               const org = orgs.find(o => o && o.uuid) || orgs[0];
                               if (!org || !org.uuid) return;
-                              let usage = null;
-                              try {
-                                const ur = await fetch(`/api/organizations/${org.uuid}/usage`, {
-                                  credentials: 'include',
-                                  cache: 'no-store'
-                                });
-                                if (ur.ok) usage = await ur.json();
-                              } catch (e) {}
                               window.__claude_ready = {
                                 org_id: org.uuid,
-                                plan: org.rate_limit_tier || org.billing_type || 'Pro',
-                                usage: usage
+                                plan: org.rate_limit_tier || org.billing_type || 'Pro'
                               };
                             })
                             .catch(() => {})
@@ -473,7 +520,6 @@ def login_claude_ephemeral(timeout_seconds: int = 300) -> dict[str, Any]:
                             "url": f"https://claude.ai/api/organizations/{org_id}/usage",
                             "org_id": org_id,
                             "plan": ready.get("plan"),
-                            "initial_usage": ready.get("usage"),
                             "headers": {
                                 "accept": "*/*",
                                 "accept-language": "en-US,en;q=0.9",
@@ -594,7 +640,7 @@ def login_gemini_ephemeral(timeout_seconds: int = 300) -> dict[str, Any]:
                         break
                     if isinstance(usage, dict) and usage.get("signed_in") and signed_in_at is None:
                         signed_in_at = time.monotonic()
-                        deadline = min(deadline, signed_in_at + 8)
+                        deadline = min(deadline, signed_in_at + 45)
             except Exception:
                 # Navigation can interrupt a WebView call while Google redirects.
                 pass
@@ -675,16 +721,18 @@ class MultiAIUsageClient:
     def fetch_provider(self, provider: str, backend: str = "auto") -> dict[str, Any]:
         if provider not in self.providers:
             raise RuntimeError(f"{provider} is not signed in or configured.")
-        cfg = self.providers[provider]
+        return self.fetch_session(provider, self.providers[provider], backend)
+
+    def fetch_session(self, provider: str, cfg: dict[str, Any], backend: str = "auto") -> dict[str, Any]:
         if provider == "gemini":
             return {
                 "provider": "gemini",
                 "plan": cfg.get("plan"),
                 "account": None,
                 "windows": [
-                    {"name": "Current Usage", "used_percent": cfg["current_used"]},
-                    {"name": "Weekly Limit", "used_percent": cfg["weekly_used"]},
-                ] if not cfg.get("message") else [],
+                    {"name": "Current Usage", "slot": "period", "used_percent": cfg["current_used"]},
+                    {"name": "Weekly Limit", "slot": "weekly", "used_percent": cfg["weekly_used"]},
+                ] if all(valid_usage_percent(cfg.get(key)) for key in ("current_used", "weekly_used")) else [],
                 "message": cfg.get("message"),
                 "raw": cfg,
             }
@@ -693,7 +741,12 @@ class MultiAIUsageClient:
 
         if provider == "chatgpt":
             url = cfg.get("url", CHATGPT_USAGE_URL)
-            raw = _http_get_json(url, headers=headers, cookie=cookie, backend=backend)
+            try:
+                raw = _http_get_json(url, headers=headers, cookie=cookie, backend=backend)
+            except UsageHTTPError as exc:
+                if exc.status != 401 or url != CHATGPT_USAGE_URL or not _renew_chatgpt_session(cfg):
+                    raise
+                raw = _http_get_json(url, headers=cfg["headers"], cookie=cfg["cookie"], backend=backend)
             return self._normalize_chatgpt(raw, cfg)
 
         if provider == "claude":
@@ -707,13 +760,7 @@ class MultiAIUsageClient:
                 if not org_id:
                     raise RuntimeError("Could not determine Claude organization UUID.")
                 url = f"https://claude.ai/api/organizations/{org_id}/usage"
-            try:
-                raw = _http_get_json(url, headers=headers, cookie=cookie, backend=backend)
-            except Exception:
-                if isinstance(cfg.get("initial_usage"), dict):
-                    raw = cfg["initial_usage"]
-                else:
-                    raise
+            raw = _http_get_json(url, headers=headers, cookie=cookie, backend=backend)
             norm = self._normalize_claude(raw)
             if cfg.get("plan") and not norm.get("plan"):
                 norm["plan"] = cfg["plan"]
@@ -722,6 +769,8 @@ class MultiAIUsageClient:
         raise ValueError(f"Unsupported provider: {provider}")
 
     def _normalize_chatgpt(self, raw: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise RuntimeError("ChatGPT usage response was unavailable.")
         claims = decode_jwt_claims(cfg.get("headers", {}).get("authorization", ""))
         auth_meta = claims.get("https://api.openai.com/auth", {})
         profile = claims.get("https://api.openai.com/profile", {})
@@ -732,15 +781,18 @@ class MultiAIUsageClient:
             if isinstance(sec, dict):
                 for win_key, label in (("primary_window", "Primary"), ("secondary_window", "Weekly")):
                     win = sec.get(win_key)
-                    if isinstance(win, dict) and "used_percent" in win:
+                    if isinstance(win, dict) and valid_usage_percent(win.get("used_percent")):
                         windows.append({
                             "name": f"{prefix} {label}",
+                            "slot": ("period" if win_key == "primary_window" else "weekly") if section_key == "rate_limit" else None,
                             "used_percent": win.get("used_percent"),
                             "resets_at": win.get("reset_at") or win.get("reset_after_seconds"),
                             "is_duration": "reset_after_seconds" in win and "reset_at" not in win,
                             "window_seconds": win.get("limit_window_seconds"),
                         })
 
+        if not windows:
+            raise RuntimeError("ChatGPT usage response contained no quota values.")
         return {
             "provider": "chatgpt",
             "plan": raw.get("plan_type") or auth_meta.get("chatgpt_plan_type"),
@@ -750,28 +802,28 @@ class MultiAIUsageClient:
         }
 
     def _normalize_claude(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise RuntimeError("Claude usage response was unavailable.")
         windows: list[dict[str, Any]] = []
         mapping = (
-            ("five_hour", "5-Hour Session"),
-            ("seven_day", "7-Day Weekly"),
-            ("seven_day_sonnet", "7-Day Sonnet"),
-            ("seven_day_opus", "7-Day Opus"),
+            ("five_hour", "5-Hour Session", "period"),
+            ("seven_day", "7-Day Weekly", "weekly"),
+            ("seven_day_sonnet", "7-Day Sonnet", None),
+            ("seven_day_opus", "7-Day Opus", None),
         )
-        for key, label in mapping:
+        for key, label, slot in mapping:
             win = raw.get(key)
-            if isinstance(win, dict) and win.get("utilization") is not None:
+            if isinstance(win, dict) and valid_usage_percent(win.get("utilization")):
                 windows.append({
                     "name": label,
+                    "slot": slot,
                     "used_percent": win.get("utilization"),
                     "resets_at": win.get("resets_at"),
                     "is_duration": False,
                     "window_seconds": None,
                 })
         if not windows:
-            windows = [
-                {"name": "5-Hour Session", "used_percent": 0, "resets_at": None, "is_duration": False, "window_seconds": None},
-                {"name": "7-Day Weekly", "used_percent": 0, "resets_at": None, "is_duration": False, "window_seconds": None},
-            ]
+            raise RuntimeError("Claude usage response contained no quota values.")
         return {
             "provider": "claude",
             "plan": None,

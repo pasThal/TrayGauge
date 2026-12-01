@@ -45,8 +45,8 @@ class ProviderQuota:
     key: str
     label: str
     plan: str
-    period_left: float  # 0..100 (outer ring)
-    weekly_left: float  # 0..100 (inner ring)
+    period_left: float | None  # 0..100 (outer ring)
+    weekly_left: float | None  # 0..100 (inner ring)
     credits_text: str = ""
     reset_text: str = ""
 
@@ -176,13 +176,13 @@ def _draw_ring(
     center: float,
     radius: float,
     thickness: float,
-    percent_left: float,
+    percent_left: float | None,
     fill_fn: Any,
     track_rgba: tuple[int, int, int, int],
     outline_rgba: tuple[int, int, int, int],
     outline_w: int,
 ) -> None:
-    pct = max(0.0, min(100.0, percent_left))
+    pct = max(0.0, min(100.0, percent_left or 0.0))
     w = max(2, int(round(thickness)))
     bbox = [center - radius, center - radius, center + radius, center + radius]
 
@@ -331,6 +331,7 @@ class TrayGaugeTrayApp:
     KEYS = ("chatgpt", "claude", "gemini")
     LABELS = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini"}
     REFRESH_SECONDS = 2
+    RETRY_SECONDS = 30
 
     def __init__(self, show_all: bool = False) -> None:
         try:
@@ -346,11 +347,11 @@ class TrayGaugeTrayApp:
         self.last_changed_key: str | None = None
         self.show_all = show_all
         self.stop_event = threading.Event()
-        self.refresh_event = threading.Event()
+        self.refresh_events = {key: threading.Event() for key in self.KEYS}
         self.session_lock = threading.Lock()
-        self.session_revision = 0
         self.sign_out_revision = 0
-        self.retry_after: dict[str, float] = {}
+        self.refresh_errors: dict[str, str] = {}
+        self.signing_in: set[str] = set()
         self.icon_state: dict[str, tuple] = {}
         self.single_icon: Any = None
         self.provider_icons: dict[str, Any] = {}
@@ -358,13 +359,9 @@ class TrayGaugeTrayApp:
 
         # Restore DPAPI-encrypted sessions if previously signed in
         saved = load_encrypted_sessions()
-        self.extra_sessions: dict[str, dict[str, Any]] = {}
-        for k, cfg in saved.items():
-            if k in self.KEYS and isinstance(cfg, dict):
-                if k == "gemini":
-                    self.extra_sessions[k] = cfg
-                else:
-                    self.client.set_provider_memory(k, cfg)
+        for key, cfg in saved.items():
+            if key in self.KEYS and isinstance(cfg, dict):
+                self.client.set_provider_memory(key, cfg)
 
     def _active_key(self) -> str | None:
         if not self.quotas:
@@ -373,20 +370,34 @@ class TrayGaugeTrayApp:
             return self.last_changed_key
         return min(
             self.quotas.keys(),
-            key=lambda k: min(self.quotas[k].period_left, self.quotas[k].weekly_left),
+            key=lambda k: min(
+                value for value in (self.quotas[k].period_left, self.quotas[k].weekly_left)
+                if value is not None
+            ),
         )
 
+    @staticmethod
+    def _format_percent(value: float | None) -> str:
+        return "Unavailable" if value is None else f"{value:.0f}% left"
+
+    def _provider_title(self, key: str) -> str:
+        quota = self.quotas.get(key)
+        label = self.LABELS[key]
+        if quota:
+            status = " (stale)" if key in self.refresh_errors else " (snapshot)" if key == "gemini" else ""
+            period = "?" if quota.period_left is None else f"{quota.period_left:.0f}%"
+            weekly = "?" if quota.weekly_left is None else f"{quota.weekly_left:.0f}%"
+            return f"{label}: {period} current | {weekly} wk{status}"
+        return f"{label}: {self.refresh_errors.get(key, 'Waiting for usage' if key in self.signed_in_keys() else 'Sign in required')}"
+
     def _tooltip_text(self) -> str:
-        if not self.quotas:
-            return "TrayGauge — Click to sign in"
-        lines = [
-            f"{q.label}: {q.period_left:.0f}% 5h | {q.weekly_left:.0f}% wk"
-            for q in self.quotas.values()
-        ]
-        return "\n".join(lines)[:127]
+        signed_in = self.signed_in_keys()
+        if not signed_in:
+            return "TrayGauge | Click to sign in"
+        return "\n".join(self._provider_title(key) for key in self.KEYS if key in signed_in)[:127]
 
     def signed_in_keys(self) -> set[str]:
-        return set(self.client.configured_providers()) | set(self.extra_sessions)
+        return set(self.client.configured_providers())
 
     def update_icons(self) -> None:
         icons = dict(self.provider_icons)
@@ -396,10 +407,8 @@ class TrayGaugeTrayApp:
             quota = self.quotas.get(self._active_key() if key == "single" else key)
             if key == "single":
                 title = self._tooltip_text()
-            elif quota:
-                title = f"{quota.label}: {quota.period_left:.0f}% 5h | {quota.weekly_left:.0f}% wk"
             else:
-                title = f"{self.LABELS[key]}: Sign in required"
+                title = self._provider_title(key)
             image_state = (quota.key, quota.period_left, quota.weekly_left) if quota else ()
             old_image, old_title = self.icon_state.get(key, (None, None))
             if image_state != old_image:
@@ -408,74 +417,93 @@ class TrayGaugeTrayApp:
                 icon.title = title
             self.icon_state[key] = (image_state, title)
 
-    def poll_once(self) -> None:
+    def poll_once(self, key: str) -> int | None:
+        from ai_usage import UsageHTTPError
+
         with self.session_lock:
-            revision = self.session_revision
-            sessions = tuple(self.client.configured_providers())
-            gemini = self.extra_sessions.get("gemini")
-            quotas = self.quotas.copy()
-            changed = self.last_changed_key
+            session = self.client.providers.get(key)
+            if session is None:
+                return None
+            config = session.copy()
 
-        results = {}
-        for key in sessions:
-            if time.monotonic() < self.retry_after.get(key, 0):
-                continue
-            try:
-                results[key] = self.client.fetch_provider(key)
-            except (OSError, RuntimeError, ValueError):
-                # Avoid repeated requests when the connection or service fails.
-                self.retry_after[key] = time.monotonic() + 30
-            else:
-                self.retry_after.pop(key, None)
-
-        if gemini:
-            current = gemini.get("current_used")
-            weekly = gemini.get("weekly_used")
-            if isinstance(current, (int, float)) and isinstance(weekly, (int, float)):
-                results["gemini"] = {
-                    "plan": gemini.get("plan"),
-                    "windows": [{"used_percent": current}, {"used_percent": weekly}],
-                }
-
-        for key, info in results.items():
-            windows = info.get("windows") or []
-            if not windows:
-                continue
-            primary = windows[0].get("used_percent")
-            weekly = windows[1].get("used_percent") if len(windows) > 1 else primary
-            period_left = max(0.0, 100.0 - primary) if isinstance(primary, (int, float)) else 100.0
-            weekly_left = max(0.0, 100.0 - weekly) if isinstance(weekly, (int, float)) else period_left
-            previous = quotas.get(key)
-            if previous and (previous.period_left, previous.weekly_left) != (period_left, weekly_left):
-                changed = key
+        quota = None
+        error = None
+        delay = self.REFRESH_SECONDS if key != "gemini" else None
+        try:
+            info = self.client.fetch_session(key, config)
+            limits = {window["slot"]: window["used_percent"] for window in info["windows"]}
+            period = limits.get("period")
+            weekly = limits.get("weekly")
+            if period is None and weekly is None:
+                raise RuntimeError("No current or weekly quota available")
             credits = (info.get("raw") or {}).get("credits")
-            quotas[key] = ProviderQuota(
+            quota = ProviderQuota(
                 key=key,
                 label=self.LABELS[key],
                 plan=str(info.get("plan") or ("Plus" if key == "chatgpt" else "Pro")).title(),
-                period_left=period_left,
-                weekly_left=weekly_left,
+                period_left=None if period is None else 100.0 - period,
+                weekly_left=None if weekly is None else 100.0 - weekly,
                 credits_text=f"{credits['balance']} credits" if isinstance(credits, dict) and "balance" in credits else "",
             )
+        except Exception as exc:
+            error = "Usage unavailable" if key == "gemini" else "Refresh failed"
+            if isinstance(exc, UsageHTTPError):
+                if exc.status in (401, 403):
+                    error = "Reconnect in Settings"
+                elif exc.status == 429:
+                    error = "Rate limited"
+            if key != "gemini":
+                delay = 60 if error == "Rate limited" else self.RETRY_SECONDS
 
         with self.session_lock:
-            if revision == self.session_revision:
-                self.quotas = quotas
-                self.last_changed_key = changed
-                self.update_icons()
+            if self.stop_event.is_set() or self.client.providers.get(key) is not session:
+                return None
+            if config != session:
+                self.client.set_provider_memory(key, config)
+                try:
+                    save_encrypted_sessions(self.client.providers)
+                except OSError as exc:
+                    print(f"[TrayGauge] Could not save renewed session: {exc}", file=sys.stderr)
+            if error:
+                self.refresh_errors[key] = error
+            else:
+                self.refresh_errors.pop(key, None)
+            if quota is not None:
+                previous = self.quotas.get(key)
+                if previous and any(
+                    old is not None and new is not None and old != new
+                    for old, new in (
+                        (previous.period_left, quota.period_left),
+                        (previous.weekly_left, quota.weekly_left),
+                    )
+                ):
+                    self.last_changed_key = key
+                self.quotas[key] = quota
+            self.update_icons()
+        return delay
 
-    def _poll_loop(self) -> None:
+    def _poll_loop(self, key: str) -> None:
+        event = self.refresh_events[key]
         while not self.stop_event.is_set():
-            self.refresh_event.clear()
+            event.clear()
             started = time.monotonic()
             try:
-                self.poll_once()
+                delay = self.poll_once(key)
             except Exception as exc:
-                print(f"[TrayGauge] Refresh failed: {exc}", file=sys.stderr)
-            self.refresh_event.wait(max(0, self.REFRESH_SECONDS - (time.monotonic() - started)))
+                print(f"[TrayGauge] {key} refresh failed: {type(exc).__name__}", file=sys.stderr)
+                delay = self.RETRY_SECONDS
+            if not self.stop_event.is_set():
+                event.wait(None if delay is None else max(0, started + delay - time.monotonic()))
+
+    def refresh_now(self) -> None:
+        for key in ("chatgpt", "claude"):
+            self.refresh_events[key].set()
 
     def sign_in(self, provider: str) -> None:
         with self.session_lock:
+            if provider in self.signing_in:
+                return
+            self.signing_in.add(provider)
             revision_at_launch = self.sign_out_revision
 
         def _worker() -> None:
@@ -500,35 +528,40 @@ class TrayGaugeTrayApp:
                 with self.session_lock:
                     if revision_at_launch != self.sign_out_revision or self.stop_event.is_set():
                         return
-                    if provider == "gemini":
-                        self.extra_sessions["gemini"] = cfg
-                    else:
-                        self.client.set_provider_memory(provider, cfg)
-                    self.session_revision += 1
+                    if provider == "gemini" and cfg.get("message") and provider in self.quotas:
+                        self.refresh_errors[provider] = "Snapshot update failed"
+                        self.update_icons()
+                        return
+                    self.client.set_provider_memory(provider, cfg)
+                    if provider != "gemini":
+                        self.quotas.pop(provider, None)
+                    self.refresh_errors.pop(provider, None)
                     self.last_changed_key = provider
-                    save_encrypted_sessions({**self.client.providers, **self.extra_sessions})
+                    save_encrypted_sessions(self.client.providers)
                     self._update_menus()
-                self.refresh_event.set()
+                self.refresh_events[provider].set()
             except Exception as exc:
                 if getattr(sys, "frozen", False):
                     ctypes.windll.user32.MessageBoxW(None, str(exc), f"TrayGauge: {provider} sign-in failed", 0x10)
                 else:
                     print(f"[TrayGauge] {provider} sign-in failed: {exc}", file=sys.stderr)
+            finally:
+                with self.session_lock:
+                    self.signing_in.discard(provider)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def sign_out_all(self) -> None:
         with self.session_lock:
-            self.session_revision += 1
             self.sign_out_revision += 1
             self.client.clear_all()
-            self.extra_sessions.clear()
-            self.quotas = {}
+            self.refresh_errors.clear()
+            self.quotas.clear()
             self.last_changed_key = None
             clear_encrypted_sessions()
             self.update_icons()
             self._update_menus()
-        self.refresh_event.set()
+        self.refresh_now()
 
     def _update_menus(self) -> None:
         for icon in [self.single_icon, *self.provider_icons.values()]:
@@ -585,6 +618,13 @@ class TrayGaugeTrayApp:
                 if signed_in:
                     if unsigned:
                         menu.add_separator()
+                    for key in self.KEYS:
+                        if key in signed_in:
+                            menu.add_command(
+                                label="Update Gemini snapshot" if key == "gemini" else f"Reconnect {self.LABELS[key]}",
+                                command=lambda k=key: (win.after(10, win.destroy), self.sign_in(k)),
+                            )
+                    menu.add_separator()
                     menu.add_command(
                         label="Sign out all",
                         command=lambda: (win.after(10, win.destroy), self.sign_out_all()),
@@ -595,17 +635,19 @@ class TrayGaugeTrayApp:
 
             def update_card() -> None:
                 nonlocal previous
-                quotas = self.quotas
-                signed_in = self.signed_in_keys()
-                state = (quotas, signed_in)
+                with self.session_lock:
+                    quotas = self.quotas.copy()
+                    signed_in = self.signed_in_keys()
+                    errors = self.refresh_errors.copy()
+                state = (quotas, signed_in, errors)
                 if state != previous:
                     previous = state
                     for child in card.winfo_children():
                         child.destroy()
-                    draw_card(quotas, signed_in)
-                win.after(self.REFRESH_SECONDS * 1000, update_card)
+                    draw_card(quotas, signed_in, errors)
+                win.after(1000, update_card)
 
-            def draw_card(quotas: dict[str, ProviderQuota], signed_in: set[str]) -> None:
+            def draw_card(quotas: dict[str, ProviderQuota], signed_in: set[str], errors: dict[str, str]) -> None:
                 if not quotas and not signed_in:
                     tk.Label(
                         card,
@@ -647,11 +689,14 @@ class TrayGaugeTrayApp:
                             font=("Segoe UI", 8),
                             anchor="w",
                         ).pack(fill="x")
+                        if q.key in errors:
+                            tk.Label(card, text=f"Stale · {errors[q.key]}", bg=bg, fg=muted,
+                                     font=("Segoe UI", 8), anchor="w").pack(fill="x")
                         _divider()
 
                         for label_txt, val_txt in (
-                            ("5-hour limit", f"{q.period_left:.0f}% left"),
-                            ("Weekly limit", f"{q.weekly_left:.0f}% left"),
+                            ("Current limit", self._format_percent(q.period_left)),
+                            ("Weekly limit", self._format_percent(q.weekly_left)),
                         ):
                             row = tk.Frame(card, bg=bg)
                             row.pack(fill="x", pady=1)
@@ -664,9 +709,11 @@ class TrayGaugeTrayApp:
                             tk.Label(row, text="Credits", bg=bg, fg=fg, font=("Segoe UI", 9)).pack(side="left")
                             tk.Label(row, text=q.credits_text, bg=bg, fg=fg, font=("Segoe UI", 9)).pack(side="right")
 
-                if "gemini" in signed_in and "gemini" not in quotas:
-                    tk.Label(card, text="Gemini usage unavailable", bg=bg, fg=muted,
-                             font=("Segoe UI", 8), anchor="w").pack(fill="x")
+                for key in self.KEYS:
+                    if key in signed_in and key not in quotas:
+                        status = errors.get(key, "Waiting for usage")
+                        tk.Label(card, text=f"{self.LABELS[key]}: {status}", bg=bg, fg=muted,
+                                 font=("Segoe UI", 8), anchor="w").pack(fill="x")
 
                 _divider()
                 footer = tk.Frame(card, bg=bg)
@@ -685,7 +732,7 @@ class TrayGaugeTrayApp:
                     signin_btn.bind("<Button-1>", _open_signin_menu)
                     signin_btn.bind("<Enter>", lambda _e: signin_btn.configure(fg="#FFFFFF"))
                     signin_btn.bind("<Leave>", lambda _e: signin_btn.configure(fg=fg))
-                    _action_btn("Refresh", lambda: self.refresh_event.set())
+                    _action_btn("Refresh", self.refresh_now)
                 else:
                     footer.pack_forget()
 
@@ -714,21 +761,23 @@ class TrayGaugeTrayApp:
         return pystray.Menu(
             pystray.MenuItem("Open TrayGauge", self.open_popover, default=True),
             *(sign_in_item(key) for key in self.KEYS),
-            pystray.MenuItem("Refresh Now", lambda _i, _m: self.refresh_event.set()),
+            pystray.MenuItem("Refresh Now", lambda _i, _m: self.refresh_now()),
             pystray.MenuItem("Sign Out All", lambda _i, _m: self.sign_out_all()),
             pystray.MenuItem("Quit", self._on_quit),
         )
 
     def _on_quit(self, _icon: Any, _item: Any) -> None:
         self.stop_event.set()
-        self.refresh_event.set()
+        for event in self.refresh_events.values():
+            event.set()
         if self.single_icon is not None:
             self.single_icon.stop()
         for icon in self.provider_icons.values():
             icon.stop()
 
     def run(self) -> None:
-        threading.Thread(target=self._poll_loop, daemon=True).start()
+        for key in self.KEYS:
+            threading.Thread(target=self._poll_loop, args=(key,), daemon=True).start()
         pystray = self.pystray
         if self.show_all:
             threads = []

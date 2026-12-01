@@ -18,9 +18,9 @@ The **outer ring** shows how much usage you have left in the current period. The
 | --- | --- |
 | ChatGPT | Live quota checks on a two-second target interval |
 | Claude | Live quota checks on a two-second target interval |
-| Gemini | Snapshot captured from the Usage limits page during sign-in |
+| Gemini | Snapshot from the Usage limits page. Use **Settings → Update Gemini snapshot** to capture a new reading. |
 
-TrayGauge uses one refresh worker and redraws the tray icon only when its appearance changes. After a failed request, it pauses requests to that provider for 30 seconds.
+ChatGPT and Claude refresh independently. TrayGauge marks the last reading as stale when a request fails and retries after 30 seconds, or 60 seconds if the provider rate-limits the request. Use **Refresh** to check again or **Settings → Reconnect** when prompted. ChatGPT readings reflect the Codex quota available to your account.
 
 ## Install
 
