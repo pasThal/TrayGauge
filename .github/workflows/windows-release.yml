@@ -1,0 +1,60 @@
+name: Windows installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: ${{ matrix.arch }}
+      - name: Locate or install Inno Setup 6
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $compiler) -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+              choco install innosetup --version=6.4.3 --yes --no-progress
+              if ($LASTEXITCODE) { throw 'Inno Setup installation failed.' }
+          }
+      - name: Compile and smoke-test installer
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.1.0' }
+          ./installer/build.ps1 -Arch $env:TARGET_ARCH -Version $version -SmokeInstall
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrayGauge-${{ matrix.arch }}
+          path: release/TrayGauge-Setup-*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: TrayGauge-*
+          path: release
+          merge-multiple: true
+      - name: Publish build assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "TrayGauge $GITHUB_REF_NAME"

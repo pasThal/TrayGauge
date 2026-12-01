@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+release/
+installer/MicrosoftEdgeWebview2Setup.exe
+usage_config.json
+*.dpapi
+.env
