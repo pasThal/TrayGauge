@@ -654,68 +654,8 @@ GEMINI_USAGE_SCRIPT = r"""
 """
 
 
-# Reuse the read-only quota query issued by the signed-in Usage Limits page.
-# The URL is discovered anew each session because Google changes the query signature.
-GEMINI_LIVE_SCRIPT = r"""
-(() => {
-  if (location.origin !== 'https://gemini.google.com') return {status: 401};
-  const path = '/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery';
-  if (!window.__trayGaugeQuotaRequest) {
-    const requests = performance.getEntriesByType('resource').filter(({name}) => {
-      const url = new URL(name);
-      return url.origin === location.origin && url.pathname === path &&
-        url.searchParams.has('query_signature') &&
-        url.searchParams.get('variables')?.includes('GEMINI_USAGE_SETTINGS');
-    });
-    const request = requests[requests.length - 1];
-    if (!request) return {status: -1};
-    window.__trayGaugeQuotaRequest = request.name;
-  }
-  if (window.__trayGaugeQuotaResult) {
-    const result = window.__trayGaugeQuotaResult;
-    delete window.__trayGaugeQuotaResult;
-    return result;
-  }
-  if (!window.__trayGaugeQuotaPending) {
-    window.__trayGaugeQuotaPending = true;
-    fetch(window.__trayGaugeQuotaRequest, {
-      credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-      signal: AbortSignal.timeout(8000),
-    }).then(async response => {
-      if (!response.ok) {
-        if ([400, 404, 410].includes(response.status)) {
-          delete window.__trayGaugeQuotaRequest;
-        }
-        return {status: response.status};
-      }
-      const text = (await response.text()).replace(/^\)\]}'\s*/, '');
-      const payload = JSON.parse(text);
-      const info = [payload].flat().map(item => item?.data?.viewer?.rpcs?.getUsageInfo)
-        .find(item => Array.isArray(item?.pools));
-      const percent = type => {
-        const used = info?.pools.find(pool => pool?.poolType === type)?.percentageUsed;
-        return typeof used === 'number' && used >= 0 && used <= 1 ? 100 * used : null;
-      };
-      const current = percent('GXU_FIVE_HOURLY');
-      const weekly = percent('GXU_WEEKLY');
-      return {
-        status: current === null && weekly === null ? 0 : 200,
-        current_used: current,
-        weekly_used: weekly,
-        plan: info?.subscriptionTier ?? null,
-      };
-    }).catch(() => ({status: 0})).then(result => {
-      window.__trayGaugeQuotaResult = result;
-      window.__trayGaugeQuotaPending = false;
-    });
-  }
-  return null;
-})()
-"""
-
-
 def _read_gemini_usage_page(
-    window: Any, stopped: threading.Event, timeout: float = 20,
+    window: Any, stopped: threading.Event, timeout: float = 30,
 ) -> dict[str, Any] | None:
     """Reload Gemini and read its rendered Usage Limits page as a resilient fallback."""
     try:
@@ -740,61 +680,41 @@ def _read_gemini_usage_page(
     return None
 
 
+def _wait_for_gemini_refresh(
+    stopped: threading.Event,
+    refresh_requested: threading.Event | None,
+    seconds: float,
+) -> None:
+    deadline = time.monotonic() + seconds
+    while not stopped.is_set() and time.monotonic() < deadline:
+        if refresh_requested is not None and refresh_requested.is_set():
+            refresh_requested.clear()
+            return
+        stopped.wait(min(0.25, max(0, deadline - time.monotonic())))
+
+
 def _watch_gemini_usage(
     window: Any, emit: Callable[[dict[str, Any]], None], stopped: threading.Event,
     snapshot: dict[str, Any], interval: int,
+    refresh_requested: threading.Event | None = None,
 ) -> None:
-    missing_since: float | None = None
     while not stopped.is_set():
         started = time.monotonic()
-        result = None
-        try:
-            while not stopped.is_set() and time.monotonic() < started + 10:
-                result = window.evaluate_js(GEMINI_LIVE_SCRIPT)
-                if isinstance(result, dict):
-                    break
-                stopped.wait(0.25)
-        except Exception:
-            pass
+        result = _read_gemini_usage_page(window, stopped)
         if stopped.is_set():
             return
-        status = result.get("status") if isinstance(result, dict) else 0
-        used_page_fallback = False
-        if status == 0 or status >= 500:
-            page_usage = _read_gemini_usage_page(window, stopped)
-            if page_usage is not None:
-                result = page_usage
-                status = 200
-                used_page_fallback = True
-        if status == 200:
-            missing_since = None
+        if result is not None:
             update = {key: result.get(key) for key in ("current_used", "weekly_used", "plan")}
             update["plan"] = snapshot.get("plan") or update["plan"]
             update["live"] = True
             update["captured_at"] = datetime.now(timezone.utc).isoformat()
             emit(update)
-            # Reloading the full page is deliberately less frequent than the
-            # lightweight query so Google is not hammered when its API changes.
-            refresh_interval = max(interval, 60) if used_page_fallback else interval
-            stopped.wait(max(0, started + refresh_interval - time.monotonic()))
-        elif status == -1:
-            # The usage page may render its percentages before the matching
-            # GraphQL resource appears in the performance timeline.
-            missing_since = missing_since or time.monotonic()
-            if time.monotonic() - missing_since >= 30:
-                emit({"error": "Waiting for live Gemini usage request"})
-            stopped.wait(2)
-        elif status == 429:
-            emit({"error": "Rate limited"})
-            stopped.wait(60)
-        elif status == 0 or status >= 500:
-            emit({"error": "Refresh failed"})
-            stopped.wait(30)
         else:
-            emit({"error": "Reconnect Gemini" if status in (401, 403) else "Live Gemini usage unavailable"})
-            # Do not tear down the private browser. Cookies can refresh and a
-            # stale GraphQL request can be rediscovered on a later pass.
-            stopped.wait(60 if status in (401, 403) else 30)
+            emit({"error": "Could not read Gemini Usage Limits; reconnect if this persists"})
+        _wait_for_gemini_refresh(
+            stopped, refresh_requested,
+            max(0, started + max(interval, 60) - time.monotonic()),
+        )
 
 
 def login_gemini_ephemeral(
@@ -802,6 +722,7 @@ def login_gemini_ephemeral(
     *,
     emit: Callable[[dict[str, Any]], None] | None = None,
     stopped: threading.Event | None = None,
+    refresh_requested: threading.Event | None = None,
     interval: int = 2,
 ) -> dict[str, Any]:
     """Read the Gemini usage page and optionally refresh in the private window."""
@@ -846,7 +767,9 @@ def login_gemini_ephemeral(
                 emit(result)
                 if not result.get("message"):
                     window.hide()
-                    _watch_gemini_usage(window, emit, closed, result, interval)
+                    _watch_gemini_usage(
+                        window, emit, closed, result, interval, refresh_requested,
+                    )
         finally:
             try:
                 window.destroy()
@@ -1032,7 +955,7 @@ class MultiAIUsageClient:
                 "plan": "Free",
                 "account": None,
                 "windows": [],
-                "message": "Usage limits unavailable for this Claude plan",
+                "message": "Claude does not provide usage percentages for this plan",
                 "raw": raw,
             }
         if not windows:

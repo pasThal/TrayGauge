@@ -1,4 +1,5 @@
 import http.cookiejar
+import threading
 import unittest
 from unittest import mock
 
@@ -66,73 +67,34 @@ class ProviderRetryTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
         renew.assert_called_once_with(cfg)
 
-    def test_gemini_discovery_miss_does_not_end_watcher(self) -> None:
-        class Window:
-            def __init__(self) -> None:
-                self.results = iter(
-                    [
-                        {"status": -1},
-                        {"status": 200, "current_used": 20, "weekly_used": 40, "plan": "PRO"},
-                    ]
-                )
-
-            def evaluate_js(self, _script):
-                return next(self.results)
-
-        class Stopped:
-            value = False
-
-            def is_set(self):
-                return self.value
-
-            def wait(self, _seconds):
-                return self.value
-
-        stopped = Stopped()
+    def test_gemini_watcher_refreshes_from_rendered_page(self) -> None:
+        stopped = threading.Event()
         updates = []
 
         def emit(update):
             updates.append(update)
-            if update.get("live"):
-                stopped.value = True
+            stopped.set()
 
-        ai_usage._watch_gemini_usage(Window(), emit, stopped, {"plan": "PRO"}, interval=15)
+        with mock.patch.object(ai_usage, "_read_gemini_usage_page", return_value={
+            "current_used": 20,
+            "weekly_used": 40,
+            "plan": "PRO",
+        }) as read_page:
+            ai_usage._watch_gemini_usage(object(), emit, stopped, {"plan": "PRO"}, interval=60)
 
+        read_page.assert_called_once()
         self.assertEqual(len(updates), 1)
         self.assertTrue(updates[0]["live"])
         self.assertEqual(updates[0]["current_used"], 20)
 
-    def test_gemini_failed_query_falls_back_to_rendered_page(self) -> None:
-        class Window:
-            def evaluate_js(self, script):
-                if script == ai_usage.GEMINI_LIVE_SCRIPT:
-                    return {"status": 0}
-                if script == "location.reload()":
-                    return None
-                return {"current_used": 25, "weekly_used": 50, "plan": "PRO"}
+    def test_manual_gemini_refresh_interrupts_cycle_wait(self) -> None:
+        stopped = threading.Event()
+        refresh_requested = threading.Event()
+        refresh_requested.set()
 
-        class Stopped:
-            value = False
+        ai_usage._wait_for_gemini_refresh(stopped, refresh_requested, 60)
 
-            def is_set(self):
-                return self.value
-
-            def wait(self, _seconds):
-                return self.value
-
-        stopped = Stopped()
-        updates = []
-
-        def emit(update):
-            updates.append(update)
-            if update.get("live"):
-                stopped.value = True
-
-        ai_usage._watch_gemini_usage(Window(), emit, stopped, {"plan": "PRO"}, interval=15)
-
-        self.assertEqual(updates[0]["current_used"], 25)
-        self.assertEqual(updates[0]["weekly_used"], 50)
-        self.assertTrue(updates[0]["live"])
+        self.assertFalse(refresh_requested.is_set())
 
 
 class ClaudeNormalizationTests(unittest.TestCase):
@@ -147,7 +109,7 @@ class ClaudeNormalizationTests(unittest.TestCase):
 
         self.assertEqual(result["plan"], "Free")
         self.assertEqual(result["windows"], [])
-        self.assertIn("unavailable", result["message"].lower())
+        self.assertIn("does not provide", result["message"].lower())
 
 
 if __name__ == "__main__":
