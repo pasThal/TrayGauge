@@ -540,9 +540,12 @@ def login_claude_ephemeral(timeout_seconds: int = 300) -> dict[str, Any]:
                               if (!Array.isArray(orgs) || !orgs.length) return;
                               const org = orgs.find(o => o && o.uuid) || orgs[0];
                               if (!org || !org.uuid) return;
+                              const freePlan = org.billing_type === 'none' ||
+                                org.rate_limit_tier === 'default_claude_ai';
                               window.__claude_ready = {
                                 org_id: org.uuid,
-                                plan: org.rate_limit_tier || org.billing_type || 'Pro'
+                                plan: freePlan ? 'Free' :
+                                  (org.rate_limit_tier || org.billing_type || null)
                               };
                             })
                             .catch(() => {})
@@ -711,6 +714,32 @@ GEMINI_LIVE_SCRIPT = r"""
 """
 
 
+def _read_gemini_usage_page(
+    window: Any, stopped: threading.Event, timeout: float = 20,
+) -> dict[str, Any] | None:
+    """Reload Gemini and read its rendered Usage Limits page as a resilient fallback."""
+    try:
+        window.evaluate_js("location.reload()")
+    except Exception:
+        # A successful reload commonly interrupts the JavaScript invocation.
+        pass
+    stopped.wait(1)
+    deadline = time.monotonic() + timeout
+    while not stopped.is_set() and time.monotonic() < deadline:
+        try:
+            usage = window.evaluate_js(GEMINI_USAGE_SCRIPT)
+            if isinstance(usage, dict) and all(
+                type(usage.get(key)) is int and 0 <= usage[key] <= 100
+                for key in ("current_used", "weekly_used")
+            ):
+                return usage
+        except Exception:
+            # Reloads and SPA navigation can briefly invalidate a WebView call.
+            pass
+        stopped.wait(0.25)
+    return None
+
+
 def _watch_gemini_usage(
     window: Any, emit: Callable[[dict[str, Any]], None], stopped: threading.Event,
     snapshot: dict[str, Any], interval: int,
@@ -730,6 +759,13 @@ def _watch_gemini_usage(
         if stopped.is_set():
             return
         status = result.get("status") if isinstance(result, dict) else 0
+        used_page_fallback = False
+        if status == 0 or status >= 500:
+            page_usage = _read_gemini_usage_page(window, stopped)
+            if page_usage is not None:
+                result = page_usage
+                status = 200
+                used_page_fallback = True
         if status == 200:
             missing_since = None
             update = {key: result.get(key) for key in ("current_used", "weekly_used", "plan")}
@@ -737,7 +773,10 @@ def _watch_gemini_usage(
             update["live"] = True
             update["captured_at"] = datetime.now(timezone.utc).isoformat()
             emit(update)
-            stopped.wait(max(0, started + interval - time.monotonic()))
+            # Reloading the full page is deliberately less frequent than the
+            # lightweight query so Google is not hammered when its API changes.
+            refresh_interval = max(interval, 60) if used_page_fallback else interval
+            stopped.wait(max(0, started + refresh_interval - time.monotonic()))
         elif status == -1:
             # The usage page may render its percentages before the matching
             # GraphQL resource appears in the performance timeline.
@@ -987,6 +1026,15 @@ class MultiAIUsageClient:
                     "is_duration": False,
                     "window_seconds": None,
                 })
+        if not windows and raw.get("member_dashboard_available") is False:
+            return {
+                "provider": "claude",
+                "plan": "Free",
+                "account": None,
+                "windows": [],
+                "message": "Usage limits unavailable for this Claude plan",
+                "raw": raw,
+            }
         if not windows:
             raise RuntimeError("Claude usage response contained no quota values.")
         return {

@@ -435,6 +435,7 @@ class TrayGaugeTrayApp:
 
         quota = None
         error = None
+        clear_quota = False
         delay = {
             "chatgpt": self.CHATGPT_REFRESH_SECONDS,
             "claude": self.CLAUDE_REFRESH_SECONDS,
@@ -446,17 +447,22 @@ class TrayGaugeTrayApp:
             period = limits.get("period")
             weekly = limits.get("weekly")
             if period is None and weekly is None:
-                raise RuntimeError("No current or weekly quota available")
-            credits = (info.get("raw") or {}).get("credits")
-            quota = ProviderQuota(
-                key=key,
-                label=self.LABELS[key],
-                plan=str(info.get("plan") or ("Plus" if key == "chatgpt" else "Pro")).title(),
-                period_left=None if period is None else 100.0 - period,
-                weekly_left=None if weekly is None else 100.0 - weekly,
-                credits_text=f"{credits['balance']} credits" if isinstance(credits, dict) and "balance" in credits else "",
-                live=key == "gemini" and config.get("live") is True,
-            )
+                if info.get("message"):
+                    error = str(info["message"])
+                    clear_quota = True
+                else:
+                    raise RuntimeError("No current or weekly quota available")
+            else:
+                credits = (info.get("raw") or {}).get("credits")
+                quota = ProviderQuota(
+                    key=key,
+                    label=self.LABELS[key],
+                    plan=str(info.get("plan") or ("Plus" if key == "chatgpt" else "Pro")).title(),
+                    period_left=None if period is None else 100.0 - period,
+                    weekly_left=None if weekly is None else 100.0 - weekly,
+                    credits_text=f"{credits['balance']} credits" if isinstance(credits, dict) and "balance" in credits else "",
+                    live=key == "gemini" and config.get("live") is True,
+                )
         except Exception as exc:
             error = "Usage unavailable" if key == "gemini" else "Refresh failed"
             if isinstance(exc, UsageHTTPError):
@@ -480,7 +486,9 @@ class TrayGaugeTrayApp:
                 self.refresh_errors[key] = error
             else:
                 self.refresh_errors.pop(key, None)
-            if quota is not None:
+            if clear_quota:
+                self.quotas.pop(key, None)
+            elif quota is not None:
                 previous = self.quotas.get(key)
                 if previous and any(
                     old is not None and new is not None and old != new

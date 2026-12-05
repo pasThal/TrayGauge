@@ -102,6 +102,53 @@ class ProviderRetryTests(unittest.TestCase):
         self.assertTrue(updates[0]["live"])
         self.assertEqual(updates[0]["current_used"], 20)
 
+    def test_gemini_failed_query_falls_back_to_rendered_page(self) -> None:
+        class Window:
+            def evaluate_js(self, script):
+                if script == ai_usage.GEMINI_LIVE_SCRIPT:
+                    return {"status": 0}
+                if script == "location.reload()":
+                    return None
+                return {"current_used": 25, "weekly_used": 50, "plan": "PRO"}
+
+        class Stopped:
+            value = False
+
+            def is_set(self):
+                return self.value
+
+            def wait(self, _seconds):
+                return self.value
+
+        stopped = Stopped()
+        updates = []
+
+        def emit(update):
+            updates.append(update)
+            if update.get("live"):
+                stopped.value = True
+
+        ai_usage._watch_gemini_usage(Window(), emit, stopped, {"plan": "PRO"}, interval=15)
+
+        self.assertEqual(updates[0]["current_used"], 25)
+        self.assertEqual(updates[0]["weekly_used"], 50)
+        self.assertTrue(updates[0]["live"])
+
+
+class ClaudeNormalizationTests(unittest.TestCase):
+    def test_free_plan_without_dashboard_is_not_a_refresh_failure(self) -> None:
+        client = ai_usage.MultiAIUsageClient(config_path=None)
+
+        result = client._normalize_claude({
+            "five_hour": None,
+            "seven_day": None,
+            "member_dashboard_available": False,
+        })
+
+        self.assertEqual(result["plan"], "Free")
+        self.assertEqual(result["windows"], [])
+        self.assertIn("unavailable", result["message"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
