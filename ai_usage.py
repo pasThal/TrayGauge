@@ -244,6 +244,45 @@ def _renew_chatgpt_session(cfg: dict[str, Any]) -> bool:
     return True
 
 
+def _merge_response_cookies(
+    cfg: dict[str, Any], jar: http.cookiejar.CookieJar, request_url: str | None = None,
+) -> None:
+    """Persist cookies rotated by a provider without leaking redirect cookies."""
+    hostname = (urlsplit(str(request_url or cfg.get("url") or "")).hostname or "").lower()
+    saved = {
+        name.strip(): value
+        for name, sep, value in (part.strip().partition("=") for part in str(cfg.get("cookie") or "").split(";"))
+        if sep
+    }
+    changed = False
+    for item in jar:
+        domain = item.domain.lstrip(".").lower()
+        if hostname and domain and hostname != domain and not hostname.endswith("." + domain):
+            continue
+        if saved.get(item.name) != item.value:
+            saved[item.name] = item.value
+            changed = True
+    if changed:
+        cfg["cookie"] = "; ".join(f"{name}={value}" for name, value in saved.items())
+
+
+def _session_get_json(
+    url: str, cfg: dict[str, Any], headers: dict[str, str], backend: str,
+) -> Any:
+    """Fetch JSON and retain any session-cookie rotations returned by the provider."""
+    jar = http.cookiejar.CookieJar()
+    try:
+        return _http_get_json(
+            url,
+            headers=headers,
+            cookie=str(cfg.get("cookie") or ""),
+            backend=backend,
+            response_cookies=jar,
+        )
+    finally:
+        _merge_response_cookies(cfg, jar, url)
+
+
 def _extract_cookie_dict(window: Any) -> dict[str, str]:
     cookies_map: dict[str, str] = {}
     try:
@@ -619,12 +658,13 @@ GEMINI_LIVE_SCRIPT = r"""
   if (location.origin !== 'https://gemini.google.com') return {status: 401};
   const path = '/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery';
   if (!window.__trayGaugeQuotaRequest) {
-    const request = performance.getEntriesByType('resource').find(({name}) => {
+    const requests = performance.getEntriesByType('resource').filter(({name}) => {
       const url = new URL(name);
       return url.origin === location.origin && url.pathname === path &&
         url.searchParams.has('query_signature') &&
         url.searchParams.get('variables')?.includes('GEMINI_USAGE_SETTINGS');
     });
+    const request = requests[requests.length - 1];
     if (!request) return {status: -1};
     window.__trayGaugeQuotaRequest = request.name;
   }
@@ -639,7 +679,12 @@ GEMINI_LIVE_SCRIPT = r"""
       credentials: 'same-origin', cache: 'no-store', redirect: 'error',
       signal: AbortSignal.timeout(8000),
     }).then(async response => {
-      if (!response.ok) return {status: response.status};
+      if (!response.ok) {
+        if ([400, 404, 410].includes(response.status)) {
+          delete window.__trayGaugeQuotaRequest;
+        }
+        return {status: response.status};
+      }
       const text = (await response.text()).replace(/^\)\]}'\s*/, '');
       const payload = JSON.parse(text);
       const info = [payload].flat().map(item => item?.data?.viewer?.rpcs?.getUsageInfo)
@@ -670,6 +715,7 @@ def _watch_gemini_usage(
     window: Any, emit: Callable[[dict[str, Any]], None], stopped: threading.Event,
     snapshot: dict[str, Any], interval: int,
 ) -> None:
+    missing_since: float | None = None
     while not stopped.is_set():
         started = time.monotonic()
         result = None
@@ -685,12 +731,20 @@ def _watch_gemini_usage(
             return
         status = result.get("status") if isinstance(result, dict) else 0
         if status == 200:
+            missing_since = None
             update = {key: result.get(key) for key in ("current_used", "weekly_used", "plan")}
             update["plan"] = snapshot.get("plan") or update["plan"]
             update["live"] = True
             update["captured_at"] = datetime.now(timezone.utc).isoformat()
             emit(update)
             stopped.wait(max(0, started + interval - time.monotonic()))
+        elif status == -1:
+            # The usage page may render its percentages before the matching
+            # GraphQL resource appears in the performance timeline.
+            missing_since = missing_since or time.monotonic()
+            if time.monotonic() - missing_since >= 30:
+                emit({"error": "Waiting for live Gemini usage request"})
+            stopped.wait(2)
         elif status == 429:
             emit({"error": "Rate limited"})
             stopped.wait(60)
@@ -699,7 +753,9 @@ def _watch_gemini_usage(
             stopped.wait(30)
         else:
             emit({"error": "Reconnect Gemini" if status in (401, 403) else "Live Gemini usage unavailable"})
-            return
+            # Do not tear down the private browser. Cookies can refresh and a
+            # stale GraphQL request can be rediscovered on a later pass.
+            stopped.wait(60 if status in (401, 403) else 30)
 
 
 def login_gemini_ephemeral(
@@ -845,16 +901,15 @@ class MultiAIUsageClient:
                 "raw": cfg,
             }
         headers = dict(cfg.get("headers", {}))
-        cookie = cfg.get("cookie", "")
 
         if provider == "chatgpt":
             url = cfg.get("url", CHATGPT_USAGE_URL)
             try:
-                raw = _http_get_json(url, headers=headers, cookie=cookie, backend=backend)
+                raw = _session_get_json(url, cfg, headers, backend)
             except UsageHTTPError as exc:
-                if exc.status != 401 or url != CHATGPT_USAGE_URL or not _renew_chatgpt_session(cfg):
+                if exc.status not in (401, 403) or url != CHATGPT_USAGE_URL or not _renew_chatgpt_session(cfg):
                     raise
-                raw = _http_get_json(url, headers=cfg["headers"], cookie=cfg["cookie"], backend=backend)
+                raw = _session_get_json(url, cfg, cfg["headers"], backend)
             return self._normalize_chatgpt(raw, cfg)
 
         if provider == "claude":
@@ -862,13 +917,15 @@ class MultiAIUsageClient:
             if not url:
                 org_id = cfg.get("org_id")
                 if not org_id:
-                    orgs = _http_get_json(CLAUDE_ORGS_URL, headers=headers, cookie=cookie, backend=backend)
+                    orgs = _session_get_json(CLAUDE_ORGS_URL, cfg, headers, backend)
                     if isinstance(orgs, list) and orgs and isinstance(orgs[0], dict):
                         org_id = orgs[0].get("uuid")
                 if not org_id:
                     raise RuntimeError("Could not determine Claude organization UUID.")
                 url = f"https://claude.ai/api/organizations/{org_id}/usage"
-            raw = _http_get_json(url, headers=headers, cookie=cookie, backend=backend)
+                cfg["org_id"] = org_id
+                cfg["url"] = url
+            raw = _session_get_json(url, cfg, headers, backend)
             norm = self._normalize_claude(raw)
             if cfg.get("plan") and not norm.get("plan"):
                 norm["plan"] = cfg["plan"]
@@ -1075,28 +1132,39 @@ def run_tray(client: MultiAIUsageClient, interval: int, backend: str) -> int:
     def on_refresh(icon: pystray.Icon, _item: Any) -> None:
         threading.Thread(target=refresh, args=(icon,), daemon=True).start()
 
+    sign_out_generation = 0
+
     def on_login_chatgpt(icon: pystray.Icon, _item: Any) -> None:
+        generation = sign_out_generation
+
         def _worker() -> None:
             try:
                 cfg = login_chatgpt_ephemeral()
+                if state["stop"] or generation != sign_out_generation:
+                    return
                 client.set_provider_memory("chatgpt", cfg)
                 refresh(icon)
             except Exception as exc:
-                state["summary"] = f"ChatGPT login error: {exc}"
+                if not state["stop"] and generation == sign_out_generation:
+                    state["summary"] = f"ChatGPT login error: {exc}"
         threading.Thread(target=_worker, daemon=True).start()
 
     def on_login_claude(icon: pystray.Icon, _item: Any) -> None:
+        generation = sign_out_generation
+
         def _worker() -> None:
             try:
                 cfg = login_claude_ephemeral()
+                if state["stop"] or generation != sign_out_generation:
+                    return
                 client.set_provider_memory("claude", cfg)
                 refresh(icon)
             except Exception as exc:
-                state["summary"] = f"Claude login error: {exc}"
+                if not state["stop"] and generation == sign_out_generation:
+                    state["summary"] = f"Claude login error: {exc}"
         threading.Thread(target=_worker, daemon=True).start()
 
     gemini_login_lock = threading.Lock()
-    sign_out_generation = 0
 
     def on_login_gemini(icon: pystray.Icon, _item: Any) -> None:
         if not gemini_login_lock.acquire(blocking=False):
