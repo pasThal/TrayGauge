@@ -23,6 +23,7 @@ import ctypes.wintypes
 import json
 import math
 import os
+import queue
 import sys
 import threading
 import time
@@ -331,7 +332,9 @@ class TrayGaugeTrayApp:
 
     KEYS = ("chatgpt", "claude", "gemini")
     LABELS = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini"}
-    REFRESH_SECONDS = 2
+    CHATGPT_REFRESH_SECONDS = 15
+    CLAUDE_REFRESH_SECONDS = 30
+    GEMINI_REFRESH_SECONDS = 15
     RETRY_SECONDS = 30
 
     def __init__(self, show_all: bool = False) -> None:
@@ -358,6 +361,8 @@ class TrayGaugeTrayApp:
         self.single_icon: Any = None
         self.provider_icons: dict[str, Any] = {}
         self._popover_open = False
+        self._ui_commands: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._ui_root: Any = None
 
         # Restore DPAPI-encrypted sessions if previously signed in
         saved = load_encrypted_sessions()
@@ -430,7 +435,11 @@ class TrayGaugeTrayApp:
 
         quota = None
         error = None
-        delay = self.REFRESH_SECONDS if key != "gemini" else None
+        delay = {
+            "chatgpt": self.CHATGPT_REFRESH_SECONDS,
+            "claude": self.CLAUDE_REFRESH_SECONDS,
+            "gemini": None,
+        }[key]
         try:
             info = self.client.fetch_session(key, config)
             limits = {window["slot"]: window["used_percent"] for window in info["windows"]}
@@ -521,6 +530,7 @@ class TrayGaugeTrayApp:
 
     def _watch_gemini(self, command: list[str], revision: int, options: dict[str, Any]) -> None:
         received = False
+        received_config = False
         with self.session_lock:
             if revision != self.sign_out_revision or self.stop_event.is_set():
                 return
@@ -550,8 +560,9 @@ class TrayGaugeTrayApp:
                         self.update_icons()
                         received = True
                         continue
-                    first_update = not received
+                    first_update = not received_config
                     received = True
+                    received_config = True
                     self.client.set_provider_memory("gemini", cfg)
                     if first_update:
                         self.last_changed_key = "gemini"
@@ -644,16 +655,38 @@ class TrayGaugeTrayApp:
                 icon.update_menu()
 
     def open_popover(self, _icon: Any = None, _item: Any = None) -> None:
-        if tk is None or self._popover_open:
+        if tk is None:
             return
-        threading.Thread(target=self._run_popover, daemon=True).start()
+        self._ui_commands.put("open")
+
+    def _pump_ui_commands(self) -> None:
+        """Run tray callback requests on Tk's owning (main) thread."""
+        if self._ui_root is None:
+            return
+        try:
+            while True:
+                command = self._ui_commands.get_nowait()
+                if command == "open" and not self._popover_open:
+                    # Keep pumping while wait_window runs its nested Tk loop.
+                    self._ui_root.after(50, self._pump_ui_commands)
+                    self._run_popover()
+                    return
+                elif command == "quit":
+                    self._ui_root.destroy()
+                    return
+        except queue.Empty:
+            pass
+        if self._ui_root is not None:
+            self._ui_root.after(50, self._pump_ui_commands)
 
     def _run_popover(self) -> None:
         """Render the dark usage popover inspired by ChatGPT's native usage card."""
         self._popover_open = True
         try:
             _enable_dpi_awareness()
-            win = tk.Tk()
+            if self._ui_root is None:
+                return
+            win = tk.Toplevel(self._ui_root)
             dpi_scale = max(1.0, win.winfo_fpixels("1i") / 96.0)
             pad_x = int(round(11 * dpi_scale))
             pad_y = int(round(7 * dpi_scale))
@@ -669,6 +702,18 @@ class TrayGaugeTrayApp:
 
             card = tk.Frame(win, bg=bg, padx=pad_x, pady=pad_y)
             card.pack(fill="both", expand=True, padx=1, pady=1)
+            update_job: str | None = None
+
+            def _close_popover() -> None:
+                nonlocal update_job
+                if update_job is not None:
+                    try:
+                        win.after_cancel(update_job)
+                    except tk.TclError:
+                        pass
+                    update_job = None
+                if win.winfo_exists():
+                    win.destroy()
 
             def _divider() -> None:
                 tk.Frame(card, bg=border, height=1).pack(fill="x", pady=int(round(5 * dpi_scale)))
@@ -688,7 +733,7 @@ class TrayGaugeTrayApp:
                 for key in unsigned:
                     menu.add_command(
                         label=f"Sign in to {self.LABELS[key]}",
-                        command=lambda k=key: (win.after(10, win.destroy), self.sign_in(k)),
+                        command=lambda k=key: (win.after(10, _close_popover), self.sign_in(k)),
                     )
                 if signed_in:
                     if unsigned:
@@ -697,19 +742,19 @@ class TrayGaugeTrayApp:
                         if key in signed_in:
                             menu.add_command(
                                 label=f"Reconnect {self.LABELS[key]}",
-                                command=lambda k=key: (win.after(10, win.destroy), self.sign_in(k)),
+                                command=lambda k=key: (win.after(10, _close_popover), self.sign_in(k)),
                             )
                     menu.add_separator()
                     menu.add_command(
                         label="Sign out all",
-                        command=lambda: (win.after(10, win.destroy), self.sign_out_all()),
+                        command=lambda: (win.after(10, _close_popover), self.sign_out_all()),
                     )
                 menu.tk_popup(event.x_root, event.y_root)
 
             previous = None
 
             def update_card() -> None:
-                nonlocal previous
+                nonlocal previous, update_job
                 with self.session_lock:
                     quotas = self.quotas.copy()
                     signed_in = self.signed_in_keys()
@@ -720,7 +765,7 @@ class TrayGaugeTrayApp:
                     for child in card.winfo_children():
                         child.destroy()
                     draw_card(quotas, signed_in, errors)
-                win.after(1000, update_card)
+                update_job = win.after(1000, update_card)
 
             def draw_card(quotas: dict[str, ProviderQuota], signed_in: set[str], errors: dict[str, str]) -> None:
                 if not quotas and not signed_in:
@@ -818,9 +863,9 @@ class TrayGaugeTrayApp:
                 margin = int(round(10 * dpi_scale))
                 win.geometry(f"{w}x{h}+{work_r - w - margin}+{work_b - h - margin}")
             update_card()
-            win.bind("<FocusOut>", lambda _e: win.destroy())
+            win.bind("<FocusOut>", lambda _e: _close_popover())
             win.focus_force()
-            win.mainloop()
+            win.wait_window()
         finally:
             self._popover_open = False
 
@@ -856,6 +901,8 @@ class TrayGaugeTrayApp:
             self.single_icon.stop()
         for icon in self.provider_icons.values():
             icon.stop()
+        if self._ui_root is not None:
+            self._ui_commands.put("quit")
 
     def run(self) -> None:
         pystray = self.pystray
@@ -878,10 +925,26 @@ class TrayGaugeTrayApp:
         for key in self.KEYS:
             threading.Thread(target=self._poll_loop, args=(key,), daemon=True).start()
 
-        if self.single_icon is not None:
+        icons = [self.single_icon] if self.single_icon is not None else list(self.provider_icons.values())
+        if tk is not None:
+            # Tcl/Tk must be created and destroyed on the main thread. pystray's
+            # detached mode leaves that thread available for Tk's event loop.
+            _enable_dpi_awareness()
+            self._ui_root = tk.Tk()
+            self._ui_root.withdraw()
+            for icon in icons:
+                icon.run_detached()
+            self._ui_root.after(50, self._pump_ui_commands)
+            try:
+                self._ui_root.mainloop()
+            finally:
+                self._ui_root = None
+                for icon in icons:
+                    icon.stop()
+        elif self.single_icon is not None:
             self.single_icon.run()
         else:
-            threads = [threading.Thread(target=icon.run) for icon in self.provider_icons.values()]
+            threads = [threading.Thread(target=icon.run) for icon in icons]
             for thread in threads:
                 thread.start()
             for thread in threads:
@@ -928,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
             ai_usage.login_gemini_ephemeral(
                 emit=lambda update: print(json.dumps(update), flush=True),
                 stopped=stopped,
-                interval=TrayGaugeTrayApp.REFRESH_SECONDS,
+                interval=TrayGaugeTrayApp.GEMINI_REFRESH_SECONDS,
             )
             return 0
         else:

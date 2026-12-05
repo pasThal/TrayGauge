@@ -4,7 +4,7 @@
   TrayGauge
 </h1>
 
-<p align="center"><strong><i>AI usage at a glance, right from your Windows tray.</i>i></strong></p>
+<p align="center"><strong><i>AI usage at a glance, right from your Windows tray.</i></strong></p>
 <br>
 See how much ChatGPT, Claude, and Gemini usage you have left from the Windows notification area.
  
@@ -16,9 +16,9 @@ The **outer ring** shows how much usage you have left in the current period. The
 
 | Provider | How usage updates |
 | --- | --- |
-| ChatGPT | Live quota checks on a two-second target interval |
-| Claude | Live quota checks on a two-second target interval |
-| Gemini | Live checks on a two-second target interval while the private Gemini session is open in the background. If live checks are unavailable, TrayGauge labels the last captured reading. |
+| ChatGPT | Live quota checks on a 15-second target interval, with session renewal when needed |
+| Claude | Live quota checks on a 30-second target interval, retaining rotated session cookies |
+| Gemini | Live checks on a 15-second target interval while the private Gemini session is open in the background. If request discovery is temporarily unavailable, TrayGauge keeps retrying and labels the last captured reading. |
 
 Providers refresh independently. TrayGauge marks the last reading as stale when a request fails and retries after 30 seconds, or 60 seconds if the provider rate-limits the request. Use **Refresh** to check again or **Settings → Reconnect** when prompted. ChatGPT readings reflect the Codex quota available to your account.
 
